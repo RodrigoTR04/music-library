@@ -3,14 +3,14 @@
 Every format keeps its tags differently (ID3 frames, Vorbis comments, MP4 atoms); this module
 maps them all onto the same fields so the rest of the app never has to care.
 
-    read(path) -> (fields, raw_rows, pictures)
+    read(source, size) -> (fields, raw_rows, pictures)
+        source    a path, or an open binary file whose .name ends in the file's extension (see remote.py)
         fields    column name -> value, ready for the `tracks` table
         raw_rows  [(tag name as written in the file, value)] for every tag found
         pictures  [(image bytes, is_front_cover)]
 """
 import base64
 import re
-from pathlib import Path
 
 import mutagen
 from mutagen.flac import Picture
@@ -263,14 +263,13 @@ def codec_name(audio):
             "WAVE": "WAV", "AIFF": "AIFF"}.get(cls, cls)
 
 
-def read(path):
-    path = Path(path)
-    audio = mutagen.File(path)
+def read(source, size):
+    audio = mutagen.File(source)
     if audio is None or audio.info is None:
         raise ValueError("not a readable audio file")
     info = audio.info
     duration = float(getattr(info, "length", 0) or 0)
-    bitrate = getattr(info, "bitrate", None) or (path.stat().st_size * 8 / duration if duration else None)
+    bitrate = getattr(info, "bitrate", None) or (size * 8 / duration if duration else None)
     fields = dict(
         codec=codec_name(audio), duration=duration, bitrate=int(bitrate) if bitrate else None,
         bitrate_mode=BITRATE_MODES.get(getattr(info, "bitrate_mode", None)),

@@ -62,6 +62,10 @@ Several folders, each shown as its own library:
 Or start with no arguments and choose folders in the browser (**Folders** in the top bar): type a path or
 browse, name each folder, then press **Scan library**.
 
+Music on another machine, read over ssh (see [Folders on another machine](#folders-on-another-machine)):
+
+    python3 server.py Desktop=rodri-desktop:/mnt/music
+
 Try it without your own music: `python3 tools/make_demo_library.py demo-music` makes an invented library
 of about 80 albums (needs ffmpeg), then `python3 server.py demo-music/Albums demo-music/Singles demo-music/Soundtracks`.
 
@@ -71,8 +75,39 @@ of about 80 albums (needs ffmpeg), then `python3 server.py demo-music/Albums dem
 | `--data ./data` | where the database and the saved folder list go (or set `MUSIC_LIBRARY_DATA`) |
 | `--rescan` | scan again even if the folders are unchanged |
 | `--remote-setup` | with a non-local `--host`, still allow choosing folders in the browser |
+| `--export FILE`, `--import FILE` | copy the database out, or replace it with one, and exit (see [Moving the database](#moving-the-database)) |
 
 `python3 scan.py ~/Music` scans without starting the server.
+
+## Folders on another machine
+
+A folder can live on another machine, say a server that has the library while this app runs somewhere else.
+Write it `host:/path` (with an optional `LABEL=` in front), or fill in **Machine** on the Folders page, whose
+**Browse** then lists that machine's folders. The scan walks the folder there and reads the tags and covers
+from this side, so only those bytes cross the network, never the audio.
+
+    python3 server.py Desktop=rodri-desktop:/mnt/music ~/Music
+    python3 scan.py rodri-desktop:~/Music
+
+It uses your own `ssh`, so anything that works for `ssh rodri-desktop` works here, a Tailscale machine name
+included. Requirements:
+
+* `ssh rodri-desktop` logs in with no prompt (keys, an agent, or Tailscale SSH), and its host key is already
+  accepted: run it once by hand if you have never connected. The app never answers a prompt for you.
+* The other machine has `python3` (3.6 or newer). Nothing else is installed there and nothing is written to it.
+
+If the connection drops, the scan stops with an error and the old database stays. A remote scan costs about one
+round trip per track (a few more when the embedded cover is large) and reads four files at once, so on a
+slow link it is slower than a local one.
+
+## Moving the database
+
+**Export database** on the Folders page downloads `music.db`; `python3 server.py --export library.db` does the
+same without a server. **Import database** (or `python3 server.py --import library.db`, with the server stopped)
+replaces this library with such a file. The folder list becomes the one the file was scanned from, so a library
+scanned on one machine can be browsed on another, and a later **Scan library** there reads those folders (fix
+any that are at a different path first). A file from a different version of the app is refused; scan again
+instead.
 
 ## What it reads
 
@@ -92,12 +127,13 @@ their file name and land under "Unknown artist".
 
 Everything the app learns about your music lives in the data folder (`./data` by default, ignored by
 git): `music.db` and `config.json` with your folder paths. Nothing is sent anywhere. Your music folders are
-opened read-only.
+opened read-only, on this machine and over ssh.
 
 The server listens on `127.0.0.1` only. It checks the `Host` and `Origin` headers, so other websites you
 have open cannot drive it. If you bind it to another address, the in-browser folder picker and scan button
 are switched off unless you pass `--remote-setup`; do that only on a network you trust, because it lets
-anyone who can reach the page list folders on this machine.
+anyone who can reach the page list folders on this machine, reach any host this machine's ssh can log in to,
+and replace the library by importing a database.
 
 ## The database
 
@@ -137,7 +173,8 @@ then `systemctl --user enable --now music-library`.
     scan.py     folders -> database                    web/setup.html   folder picker and scan page
     tags.py     one reader per tag format              web/fonts/       Archivo (SIL OFL, see OFL.txt)
     derive.py   database -> browsing tables            tools/           demo library generator
-    config.py   saved folders and data location
+    config.py   saved folders and data location        remote.py        folders on other machines, over ssh
+    dbfile.py   database import and export
 
 The type is Archivo (variable weight and width), a narrow heavy cut for titles and normal width for the rest.
 Each album's dominant cover colour tints its sheet and drives the colour-by-year chart on the Overview.

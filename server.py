@@ -9,6 +9,9 @@
 Options
     --rescan       scan again even though the folders have not changed
     --port 8766    --host 127.0.0.1    --data ./data (database and saved folder list)
+    --export FILE  copy the database to FILE and exit      --import FILE  replace the database with FILE and exit
+
+A folder on another machine is written host:/path and read over ssh (see remote.py).
 
 Nothing in your music folders is ever written to. The database is a separate file in the data folder.
 
@@ -17,10 +20,13 @@ Endpoints
     /api/library         artists, albums, genres, years, flags, stats and light track rows
     /api/track/<id>      one track: all columns, lyrics, raw tags
     /cover/<hash>.jpg    cover thumbnail
+    /api/export          download the database       POST /api/import   replace it with an uploaded one
 """
 import argparse
 import json
+import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -29,6 +35,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import config
+import dbfile
+import remote
 import scan
 import tags
 
@@ -153,6 +161,16 @@ class App:
         r = self.db().execute("SELECT mime, data FROM covers WHERE hash=?", (h,)).fetchone()
         return (r["mime"], r["data"]) if r else None
 
+    def import_db(self, new):
+        """Make the uploaded database at `new` the library. False if a scan is running (nothing changes)."""
+        with self.scanner.lock:
+            if self.scanner.state["state"] == "running":
+                return False
+            dbfile.install(self.data, new)
+            self.scanner.state = {"state": "idle"}
+        self.reload()
+        return True
+
     # -- setup
     def config(self):
         roots = config.load(self.data).get("roots", [])
@@ -164,8 +182,13 @@ class App:
                 "home": str(Path.home()), "formats": sorted(e[1:] for e in tags.AUDIO_EXTS)}
 
 
-def list_dir(path):
-    """Subfolders of a directory, for the folder picker."""
+def list_dir(path, host=None):
+    """Subfolders of a directory, for the folder picker; on another machine when `host` is given."""
+    if host:
+        try:
+            return remote.call(remote.check_host(host), "ls", path=path, exts=sorted(tags.AUDIO_EXTS))[0]
+        except (OSError, remote.RemoteError) as e:
+            raise ValueError(str(e))
     p = Path(path or Path.home()).expanduser()
     if not p.is_dir():
         raise ValueError(f"{p} is not a folder.")
@@ -206,6 +229,40 @@ def make_handler(app):
         def send_json(self, obj, status=200):
             body = obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode()
             self.send_bytes(body, "application/json; charset=utf-8", status, {"Cache-Control": "no-cache"})
+
+        def send_file(self, path, name):
+            with open(path, "rb") as f:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.sqlite3")
+                self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                self.end_headers()
+                if self.command != "HEAD":
+                    shutil.copyfileobj(f, self.wfile, 1 << 20)
+
+        def receive_db(self):
+            """Take an uploaded database off the socket (it can be large, so it goes straight to disk) and install it."""
+            size = self.headers.get("Content-Length") or ""
+            if not size.isdigit() or int(size) == 0:
+                return self.send_json({"error": "No file was sent."}, 400)
+            app.data.mkdir(parents=True, exist_ok=True)
+            tmp = dbfile.incoming(app.data)
+            try:
+                with open(tmp, "wb") as f:
+                    left = int(size)
+                    while left:
+                        chunk = self.rfile.read(min(1 << 20, left))
+                        if not chunk:
+                            return self.send_json({"error": "The upload was cut short."}, 400)
+                        f.write(chunk)
+                        left -= len(chunk)
+                if not app.import_db(tmp):
+                    return self.send_json({"error": "A scan is running. Wait for it to finish."}, 409)
+            except ValueError as e:
+                return self.send_json({"error": str(e)}, 400)
+            finally:
+                tmp.unlink(missing_ok=True)
+            self.send_json({"ok": True})
 
         def page(self, name):
             self.send_bytes((WEB / name).read_bytes(), "text/html; charset=utf-8", extra={"Cache-Control": "no-cache"})
@@ -256,13 +313,16 @@ def make_handler(app):
                     if not app.setup_enabled:
                         return self.send_json({"error": "Choosing folders in the browser is turned off."}, 403)
                     try:
-                        return self.send_json(list_dir(parse_qs(url.query).get("path", [""])[0]))
+                        query = parse_qs(url.query)
+                        return self.send_json(list_dir(query.get("path", [""])[0], query.get("host", [""])[0]))
                     except ValueError as e:
                         return self.send_json({"error": str(e)}, 400)
                 if not app.has_library():
                     return self.send_json({"error": "no library yet"}, 404)
                 if path == "/api/library":
                     return self.send_json(app.library())
+                if path == "/api/export":
+                    return self.send_file(config.db_path(app.data), "music-library.db")
                 if m := re.fullmatch(r"/api/track/(\d+)", path):
                     t = app.track(int(m[1]))
                     return self.send_json(t) if t else self.send_json({"error": "not found"}, 404)
@@ -277,10 +337,13 @@ def make_handler(app):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if not self.trusted() or "application/json" not in (self.headers.get("Content-Type") or ""):
+            kind = self.headers.get("Content-Type") or ""
+            if not self.trusted() or not ("application/json" in kind or path == "/api/import" and "application/octet-stream" in kind):
                 return self.send_json({"error": "forbidden"}, 403)
             if not app.setup_enabled:
                 return self.send_json({"error": "Choosing folders in the browser is turned off."}, 403)
+            if path == "/api/import":
+                return self.receive_db()
             body = self.body_json()
             if body is None:
                 return self.send_json({"error": "bad request"}, 400)
@@ -311,9 +374,23 @@ def main():
     ap.add_argument("--rescan", action="store_true", help="scan again even if nothing changed")
     ap.add_argument("--remote-setup", action="store_true",
                     help="with a --host other than localhost, still allow choosing folders and scanning in the browser")
+    ap.add_argument("--export", metavar="FILE", help="copy the library database to FILE and exit")
+    ap.add_argument("--import", dest="import_file", metavar="FILE",
+                    help="replace the library database (and the folder list) with FILE and exit; stop a running server first")
     args = ap.parse_args()
 
     data = config.data_dir(args.data)
+    if args.export or args.import_file:
+        try:
+            if args.export:
+                dbfile.export(data, args.export)
+                print(f"Exported {config.db_path(data)} -> {args.export}")
+            else:
+                dbfile.import_file(data, args.import_file)
+                print(f"Imported {args.import_file} -> {config.db_path(data)}")
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"error: {e}")
+        return
     loopback = args.host in ("127.0.0.1", "localhost", "::1")
     app = App(data, setup_enabled=loopback or args.remote_setup)
     app.loopback_only = loopback

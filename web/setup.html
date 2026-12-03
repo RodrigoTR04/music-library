@@ -59,6 +59,7 @@ p.lead { color: var(--ink); font-size: 18px; }
 
 .add { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 18px; margin-top: 22px; }
 .add input { flex: 1 1 320px; background: transparent; border: 0; border-bottom: 1px solid var(--ink3); border-radius: 0; padding: 6px 2px; }
+.add input.host { flex: 0 1 190px; }
 .add input::placeholder { color: var(--ink3); }
 .add input:focus { outline: none; border-bottom: 2px solid var(--mark); margin-bottom: -1px; }
 .btn { padding: 7px 16px; border: 1px solid var(--ink3); border-radius: 2px; }
@@ -80,6 +81,13 @@ p.lead { color: var(--ink); font-size: 18px; }
 .picker li button:hover, .picker li button:focus-visible { background: var(--wash); border-left-color: var(--ink); }
 .picker .none { padding: 10px 16px; color: var(--ink2); }
 .picker .foot { display: flex; gap: 10px; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--rule); }
+
+/* database file */
+.file { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+.file .btn { display: inline-block; text-decoration: none; cursor: pointer; }
+.file input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.file input[type=file]:focus-visible + .btn { outline: 2px solid var(--mark); outline-offset: 2px; }
+.file [hidden] { display: none; }
 
 /* scanning */
 .scan { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: center; }
@@ -105,14 +113,16 @@ details li { margin: 6px 0; overflow-wrap: anywhere; }
   <h1 class="face">Choose the folders your music lives in.</h1>
   <p class="lead">Add one folder or several. The app reads the tags and cover art from every track inside them and builds a database it can browse quickly.</p>
   <p class="note">Your files are only read, never changed. Formats: <span id="formats">mp3, flac, ogg, opus, m4a, wav, aiff</span>. Scanning takes a few seconds per thousand tracks.</p>
+  <p class="note">Music on another machine is read over ssh: put its name in <b>Machine</b> (a Tailscale name works, like <code>rodri-desktop</code>). <code>ssh</code> to it must already work from here without a password, and it needs <code>python3</code>.</p>
 
   <h2 class="face">Folders</h2>
   <div id="rootsArea"></div>
 
   <div id="addArea">
     <form class="add" id="addForm">
+      <input id="host" class="host" type="text" autocomplete="off" spellcheck="false" placeholder="This computer" aria-label="Machine, empty for this computer">
       <input id="path" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/your/music" aria-label="Folder path">
-      <button class="btn" type="submit">Add folder</button>
+      <button class="btn" type="submit" id="add">Add folder</button>
       <button class="btn" type="button" id="browse" aria-expanded="false">Browse</button>
     </form>
     <p class="err" id="addErr" role="alert"></p>
@@ -133,6 +143,14 @@ details li { margin: 6px 0; overflow-wrap: anywhere; }
   <div class="bar" id="bar" hidden><i id="barFill"></i></div>
   <p class="status" id="status" role="status" aria-live="polite"></p>
   <div class="result" id="result"></div>
+
+  <h2 class="face">Database</h2>
+  <p>Everything the scan found lives in one file. Export it to keep a copy or browse the same library on another machine; importing replaces this library and its folder list with the file's.</p>
+  <div class="file">
+    <a class="btn" id="export" href="/api/export" download hidden>Export database</a>
+    <span id="importArea"><input id="importFile" type="file" accept=".db,.sqlite,.sqlite3,application/vnd.sqlite3,application/octet-stream"><label class="btn" for="importFile" id="importLabel">Import database</label></span>
+  </div>
+  <p class="status" id="dbStatus" role="status" aria-live="polite"></p>
 </main>
 
 <script>
@@ -141,47 +159,55 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const n = x => Number(x).toLocaleString();
 const plural = (x, w) => `${n(x)} ${w}${x === 1 ? "" : "s"}`;
-let roots = [], hasLibrary = false, canSetup = true, timer = null, picker = { path: "", parent: null };
+let roots = [], hasLibrary = false, canSetup = true, home = "", timer = null, picker = { path: "", parent: null };
 
 async function api(path, body) {
-  const res = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const file = body instanceof Blob;                         // a database to import goes up as it is
+  const res = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": file ? "application/octet-stream" : "application/json" }, body: file ? body : JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status });
   return data;
 }
 
+const plain = ({ label, path, host }) => ({ label, path, ...(host ? { host } : {}) });
+const where = r => r.host ? `${r.host}:${r.path}` : r.path;
+
 function drawRoots() {
   $("#rootsArea").innerHTML = roots.length ? `<ul class="roots">${roots.map((r, i) => `
-    <li><input class="name" value="${esc(r.label)}" data-i="${i}" aria-label="Name for ${esc(r.path)}" ${canSetup ? "" : "disabled"}>
+    <li><input class="name" value="${esc(r.label)}" data-i="${i}" aria-label="Name for ${esc(where(r))}" ${canSetup ? "" : "disabled"}>
       <span class="count">${r.n_tracks != null ? plural(r.n_tracks, "track") : ""}</span>
-      <span class="path">${esc(r.path)}</span>
+      <span class="path">${esc(where(r))}</span>
       ${canSetup ? `<button class="remove" data-rm="${i}" aria-label="Remove ${esc(r.label)}">Remove</button>` : ""}</li>`).join("")}</ul>`
     : `<p class="empty">No folders yet. Add one below.</p>`;
   $("#scan").disabled = !roots.length || !canSetup;
   $("#toLibrary").hidden = !hasLibrary;
+  $("#export").hidden = !hasLibrary;
+  $("#importArea").hidden = !canSetup;
 }
 
 async function saveRoots(next) {
-  roots = (await api("/api/config", { roots: next.map(({ label, path }) => ({ label, path })) })).roots
-    .map(r => ({ ...r, n_tracks: (roots.find(o => o.path === r.path) || {}).n_tracks }));
+  roots = (await api("/api/config", { roots: next.map(plain) })).roots
+    .map(r => ({ ...r, n_tracks: (roots.find(o => o.path === r.path && o.host === r.host) || {}).n_tracks }));
   drawRoots();
 }
 
-async function addPath(path) {
+async function addPath(path, host = $("#host").value.trim()) {
   $("#addErr").textContent = "";
   if (!path.trim()) return;
+  $("#add").disabled = true;                                  // a folder on another machine is checked over ssh
   try {
-    await saveRoots([...roots, { path: path.trim() }]);
+    await saveRoots([...roots, { path: path.trim(), ...(host ? { host } : {}) }]);
     $("#path").value = "";
     closePicker();
   } catch (e) { $("#addErr").textContent = e.message; }
+  $("#add").disabled = false;
 }
 
 /* ---- folder picker */
 function closePicker() { $("#picker").hidden = true; $("#browse").setAttribute("aria-expanded", "false"); }
 async function browse(path) {
   try {
-    const d = await api("/api/fs?path=" + encodeURIComponent(path || ""));
+    const d = await api("/api/fs?path=" + encodeURIComponent(path || "") + "&host=" + encodeURIComponent($("#host").value.trim()));
     picker = d;
     $("#picker").hidden = false;
     $("#browse").setAttribute("aria-expanded", "true");
@@ -197,6 +223,7 @@ async function browse(path) {
 $("#browse").onclick = () => $("#picker").hidden ? browse($("#path").value.trim()) : closePicker();
 $("#up").onclick = () => picker.parent && browse(picker.parent);
 $("#useHere").onclick = () => addPath(picker.path);
+$("#host").onchange = () => { closePicker(); $("#path").placeholder = ($("#host").value.trim() ? "~/Music" : home + "/Music"); };
 $("#dirs").onclick = e => {
   const b = e.target.closest("[data-dir]");
   if (b) browse(b.dataset.dir);
@@ -246,8 +273,24 @@ async function poll() {
 }
 $("#scan").onclick = async () => {
   $("#addErr").textContent = "";
-  try { drawScan(await api("/api/scan", { roots: roots.map(({ label, path }) => ({ label, path })) })); poll(); }
+  try { drawScan(await api("/api/scan", { roots: roots.map(plain) })); poll(); }
   catch (e) { $("#status").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+};
+
+/* ---- database file */
+$("#importFile").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  if (hasLibrary && !confirm("Replace the current library and its folder list with " + file.name + "?")) return;
+  const status = $("#dbStatus");
+  status.textContent = `Importing ${file.name} (${(file.size / 1048576).toFixed(1)} MB)...`;
+  try {
+    await api("/api/import", file);
+    hasLibrary = true;
+    await load(false);
+    status.innerHTML = `Imported ${esc(file.name)}. <a href="/">Open the library</a>`;
+  } catch (err) { status.innerHTML = `<span class="err">${esc(err.message)}</span>`; }
 };
 
 async function load(first = true) {
@@ -255,7 +298,8 @@ async function load(first = true) {
   roots = c.roots; hasLibrary = c.has_library; canSetup = c.can_setup;
   $("#addArea").hidden = !canSetup;
   $("#locked").hidden = canSetup;
-  $("#path").placeholder = c.home + "/Music";
+  home = c.home;
+  $("#path").placeholder = home + "/Music";
   drawRoots();
   if (first) { drawScan(c.scan); if (c.scan.state === "running") poll(); }
 }
