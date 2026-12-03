@@ -23,6 +23,7 @@ Endpoints
     /api/export          download the database       POST /api/import   replace it with an uploaded one
 """
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -42,7 +43,20 @@ import tags
 
 HERE = Path(__file__).resolve().parent
 WEB = HERE / "web"
-LOOPBACK = {"localhost", "127.0.0.1", "[::1]", "::1"}
+TAILSCALE = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
+
+
+def private_host(name, names=False):
+    """Is this address one that only this machine or your Tailscale network can reach? Any loopback address
+    (127.0.0.0/8, ::1) or a Tailscale one (100.64.0.0/10, fd7a:115c:a1e0::/48), and "localhost". With
+    names=True, also a machine name as a browser writes it in the Host header: a Tailscale name (*.ts.net) or a
+    bare one like rodri-desktop. Neither can be a web site's own domain, so DNS rebinding cannot use them."""
+    name = name.strip("[]").lower()
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return name == "localhost" or names and (name.endswith(".ts.net") or "." not in name and name != "")
+    return ip.is_loopback or any(ip in net for net in TAILSCALE)
 
 TRACK_COLS = """id, source, album_id, artist_id, album_pos, flags, search, filename, file_size,
     duration, bitrate, title, artist, album, track_no, disc_no, disc_total, year, genre, composer,
@@ -278,7 +292,7 @@ def make_handler(app):
             have open could otherwise post to localhost, or reach it through DNS rebinding."""
             h = self.headers.get("Host") or ""
             host = h[:h.index("]") + 1] if h.startswith("[") and "]" in h else h.rsplit(":", 1)[0]
-            if app.loopback_only and host not in LOOPBACK:
+            if app.private_only and not private_host(host, names=True):
                 return False
             origin = self.headers.get("Origin")
             return not origin or urlparse(origin).netloc == self.headers.get("Host")
@@ -373,7 +387,7 @@ def main():
     ap.add_argument("--data", help="where the database and saved folder list live (default ./data)")
     ap.add_argument("--rescan", action="store_true", help="scan again even if nothing changed")
     ap.add_argument("--remote-setup", action="store_true",
-                    help="with a --host other than localhost, still allow choosing folders and scanning in the browser")
+                    help="with a --host that is not loopback or Tailscale, still allow choosing folders and scanning in the browser")
     ap.add_argument("--export", metavar="FILE", help="copy the library database to FILE and exit")
     ap.add_argument("--import", dest="import_file", metavar="FILE",
                     help="replace the library database (and the folder list) with FILE and exit; stop a running server first")
@@ -391,9 +405,9 @@ def main():
         except (OSError, ValueError) as e:
             raise SystemExit(f"error: {e}")
         return
-    loopback = args.host in ("127.0.0.1", "localhost", "::1")
-    app = App(data, setup_enabled=loopback or args.remote_setup)
-    app.loopback_only = loopback
+    private = private_host(args.host)
+    app = App(data, setup_enabled=private or args.remote_setup)
+    app.private_only = private
 
     saved = config.load(data).get("roots", [])
     roots, changed = saved, False
@@ -412,7 +426,7 @@ def main():
 
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     srv.daemon_threads = True
-    url = f"http://{'localhost' if loopback else args.host}:{args.port}"
+    url = f"http://{'localhost' if args.host in ('127.0.0.1', 'localhost', '::1') else args.host}:{args.port}"
     if roots and (args.rescan or changed or not app.has_library()):
         print("Scanning " + ", ".join(f"{r['label']} ({r['path']})" for r in roots) + " ...", flush=True)
         app.scanner.start(roots)

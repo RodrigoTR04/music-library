@@ -129,11 +129,14 @@ Everything the app learns about your music lives in the data folder (`./data` by
 git): `music.db` and `config.json` with your folder paths. Nothing is sent anywhere. Your music folders are
 opened read-only, on this machine and over ssh.
 
-The server listens on `127.0.0.1` only. It checks the `Host` and `Origin` headers, so other websites you
-have open cannot drive it. If you bind it to another address, the in-browser folder picker and scan button
-are switched off unless you pass `--remote-setup`; do that only on a network you trust, because it lets
-anyone who can reach the page list folders on this machine, reach any host this machine's ssh can log in to,
-and replace the library by importing a database.
+The server listens on `127.0.0.1` by default. It checks the `Host` and `Origin` headers, so other websites you
+have open cannot drive it. `--host` can also be another loopback address (`127.0.0.2`) or one of this machine's
+Tailscale addresses (`100.x.y.z`, `fd7a:115c:a1e0::...`); the page is then reachable from your tailnet, by
+address, by `*.ts.net` name or by short machine name (also through `tailscale serve`), and everyone on that
+tailnet can use the folder picker, scan button, ssh folders and database import. Bind it to anything else
+(`0.0.0.0`, a LAN address) and those are switched off unless you pass `--remote-setup`; do that only on a
+network you trust, because it lets anyone who can reach the page list folders on this machine, reach any host
+this machine's ssh can log in to, and replace the library by importing a database.
 
 ## The database
 
