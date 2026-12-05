@@ -23,6 +23,8 @@ Endpoints
     /api/export          download the database       POST /api/import   replace it with an uploaded one
 """
 import argparse
+import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -57,6 +59,39 @@ def private_host(name, names=False):
     except ValueError:
         return name == "localhost" or names and (name.endswith(".ts.net") or "." not in name and name != "")
     return ip.is_loopback or any(ip in net for net in TAILSCALE)
+
+
+FONT_TYPES = {"ttf": "font/ttf", "woff2": "font/woff2"}
+
+
+def etag(body):
+    return f'W/"{hashlib.sha1(body).hexdigest()[:20]}"'
+
+
+def accepts_gzip(header):
+    """Does an Accept-Encoding header allow gzip? "gzip" or "*" with a q-value above zero."""
+    q = {}
+    for part in (header or "").lower().split(","):
+        name, *params = [x.strip() for x in part.split(";")]
+        weight = 1.0
+        for p in params:
+            if p.startswith("q="):
+                try:
+                    weight = float(p[2:])
+                except ValueError:
+                    weight = 0.0
+        q[name] = weight
+    return q.get("gzip", q.get("x-gzip", q.get("*", 0))) > 0
+
+
+class Payload:
+    """A response body kept with its gzipped copy and ETag, so repeat requests cost nothing."""
+
+    def __init__(self, body):
+        self.body = body
+        self.gzip = gzip.compress(body, 6)
+        self.etag = etag(body)
+
 
 TRACK_COLS = """id, source, album_id, artist_id, album_pos, flags, search, filename, file_size,
     duration, bitrate, title, artist, album, track_no, disc_no, disc_total, year, genre, composer,
@@ -97,6 +132,7 @@ class Scanner:
             self.state = {"state": "done", "tracks": res["tracks"], "albums": res["albums"], "artists": res["artists"],
                           "seconds": res["seconds"], "unreadable": [{"path": p, "error": e} for p, e in res["errors"][:50]],
                           "n_unreadable": len(res["errors"])}
+            self.app.warm()
 
 
 class App:
@@ -106,12 +142,14 @@ class App:
         self.local = threading.local()
         self.generation = 0
         self._library = None
+        self.lock = threading.Lock()
         self.scanner = Scanner(self)
 
     # -- database
     def reload(self):
-        self._library = None
-        self.generation += 1
+        with self.lock:
+            self._library = None
+            self.generation += 1
 
     def db(self):
         loc = self.local
@@ -133,10 +171,19 @@ class App:
         except sqlite3.Error:
             return False
 
+    def warm(self):
+        """Build the library payload ahead of the first page load."""
+        try:
+            if self.has_library():
+                self.library()
+        except Exception:                           # the request that needs it will report the problem
+            pass
+
     # -- data for the UI
     def library(self):
-        """Everything the UI needs, read straight from the derived tables."""
-        if self._library is None:
+        """Everything the UI needs, read straight from the derived tables, as a Payload."""
+        lib, gen = self._library, self.generation
+        if lib is None:
             q = lambda sql: [dict(r) for r in self.db().execute(sql)]
             unjson = lambda rows, *keys: [{**r, **{k: json.loads(r[k]) for k in keys}} for r in rows]
             payload = {
@@ -159,8 +206,11 @@ class App:
                 t["genres"] = genres.get(t["id"], [])
                 if not t["title"]:                  # untagged: show the file name
                     t["title"] = Path(t["filename"] or "").stem or None
-            self._library = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-        return self._library
+            lib = Payload(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+            with self.lock:
+                if self.generation == gen:          # a scan or import that landed meanwhile makes this one stale
+                    self._library = lib
+        return lib
 
     def track(self, tid):
         r = self.db().execute("SELECT * FROM tracks WHERE id=?", (tid,)).fetchone()
@@ -183,6 +233,7 @@ class App:
             dbfile.install(self.data, new)
             self.scanner.state = {"state": "idle"}
         self.reload()
+        threading.Thread(target=self.warm, daemon=True).start()
         return True
 
     # -- setup
@@ -240,6 +291,20 @@ def make_handler(app):
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+        def send_payload(self, p, ctype):
+            """A Payload, revalidated by ETag (304 when the browser's copy is current) and gzipped when accepted."""
+            extra = {"Cache-Control": "no-cache", "ETag": p.etag, "Vary": "Accept-Encoding"}
+            held = [t.strip().removeprefix("W/") for t in (self.headers.get("If-None-Match") or "").split(",")]
+            if "*" in held or p.etag.removeprefix("W/") in held:
+                self.send_response(304)
+                for k, v in extra.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                return
+            if accepts_gzip(self.headers.get("Accept-Encoding")):
+                return self.send_bytes(p.gzip, ctype, extra=dict(extra, **{"Content-Encoding": "gzip"}))
+            self.send_bytes(p.body, ctype, extra=extra)
+
         def send_json(self, obj, status=200):
             body = obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode()
             self.send_bytes(body, "application/json; charset=utf-8", status, {"Cache-Control": "no-cache"})
@@ -279,7 +344,7 @@ def make_handler(app):
             self.send_json({"ok": True})
 
         def page(self, name):
-            self.send_bytes((WEB / name).read_bytes(), "text/html; charset=utf-8", extra={"Cache-Control": "no-cache"})
+            self.send_payload(Payload((WEB / name).read_bytes()), "text/html; charset=utf-8")
 
         def redirect(self, where):
             self.send_response(302)
@@ -316,8 +381,8 @@ def make_handler(app):
                     return self.page("index.html") if app.has_library() else self.redirect("/setup")
                 if path == "/setup":
                     return self.page("setup.html")
-                if m := re.fullmatch(r"/fonts/([\w.-]+\.(?:ttf|woff2))", path):
-                    return self.send_bytes((WEB / "fonts" / m[1]).read_bytes(), "font/ttf",
+                if (m := re.fullmatch(r"/fonts/([\w.-]+\.(ttf|woff2))", path)) and (WEB / "fonts" / m[1]).is_file():
+                    return self.send_bytes((WEB / "fonts" / m[1]).read_bytes(), FONT_TYPES[m[2]],
                                            extra={"Cache-Control": "max-age=31536000"})
                 if path == "/api/config":
                     return self.send_json(dict(app.config(), can_setup=app.setup_enabled))
@@ -334,7 +399,7 @@ def make_handler(app):
                 if not app.has_library():
                     return self.send_json({"error": "no library yet"}, 404)
                 if path == "/api/library":
-                    return self.send_json(app.library())
+                    return self.send_payload(app.library(), "application/json; charset=utf-8")
                 if path == "/api/export":
                     return self.send_file(config.db_path(app.data), "music-library.db")
                 if m := re.fullmatch(r"/api/track/(\d+)", path):
@@ -430,8 +495,10 @@ def main():
     if roots and (args.rescan or changed or not app.has_library()):
         print("Scanning " + ", ".join(f"{r['label']} ({r['path']})" for r in roots) + " ...", flush=True)
         app.scanner.start(roots)
-    elif not roots:
-        print("No music folders yet: choose them in the browser.", flush=True)
+    else:
+        threading.Thread(target=app.warm, daemon=True).start()
+        if not roots:
+            print("No music folders yet: choose them in the browser.", flush=True)
     print(f"Music Library on {url}", flush=True)
     try:
         srv.serve_forever()
